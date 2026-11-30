@@ -311,10 +311,18 @@ anything else live in the same file as the domain class, not in a separate utili
 schema that defines the file format of the class, and the type inferred from it: they sit above the class in its file,
 not in a `<Class>JsonSchema.ts` of their own.
 
+The ORM entity schema that maps a class to its table (a MikroORM `EntitySchema`) likewise lives in the class's file, not
+in a `<Class>Schema.ts` of its own, but directly below the class rather than above it. The schema names the class
+(`new EntitySchema<ReleaseRecord>({ class: ReleaseRecord, ... })`) and is built when the module loads, while a class
+does not exist before its declaration runs, so a schema above it fails at load time with "Cannot access 'ReleaseRecord'
+before initialization". Below the class it also reads in order: first what the record is, then how it is stored.
+
 ~~~text
 myapp/client/
   store-client.ts   # StoreError, local helpers, and class StoreClient
   cli.ts
+myapp/releases/
+  release-record.ts # class ReleaseRecord, then ReleaseRecordSchema
 ~~~
 
 Exception: types shared across independently deployable components go in a dedicated shared module, not duplicated in
@@ -1106,3 +1114,65 @@ public async secretPresent(provider: OidcProviderJson): Promise<boolean> { ... }
 public readonly isLocalEnabled: boolean;
 public async isSecretPresent(provider: OidcProviderJson): Promise<boolean> { ... }
 ~~~
+
+## 40. A record class reads and writes its own rows; nothing else queries the entity manager
+
+Every database read and write of an ORM entity (a record class with an `EntitySchema`, rule 12) is a method of that
+class. Code outside the class never calls the entity manager's `find`, `findOne`, `count`, `insert`, `upsert`,
+`nativeUpdate`, `nativeDelete`, `persist` or `flush` for it, and there is no separate repository class that holds the
+queries of one record or of several.
+
+- Finding, listing, counting and creating rows are **static methods** in the `CLASS` section (rule 38): `findById`,
+  `findByTokenHash` (null when there is none), `listByUser`, `listAll`, `create` (builds the record, inserts it and
+  returns it). Changing or removing a record that was loaded is an **instance method**: `key.markUsed(...)`,
+  `key.delete(...)`.
+- Each of these methods takes the `EntityManager` that the caller is working in as its **first parameter**.
+- The methods **never fork the entity manager and never start a transaction**. A method that writes runs its statement
+  right away. The unit of work belongs to the caller: a service operation forks the entity manager once
+  (`this.entityManager.fork()`), or opens `transactional(...)` when its writes must happen together, and passes that
+  one entity manager to every record method that it calls.
+- A query that involves several tables goes on the record that it returns, or that it is about, and may call the static
+  methods of the others.
+- What a record is for, such as when a key counts as expired or whether a use is worth noting, stays in the service.
+  The record's methods only find and store rows.
+
+The entity manager itself appears in two places only: the code that opens the database and registers the schemas, and
+the services, which only `fork()` it or open `transactional(...)` on it and hand it on.
+
+~~~typescript
+// Not this: a repository with a method per query, which forks for each call, so two writes are never one unit of work.
+export class ApiKeyRepository {
+
+    // -----------------------------------------------------------------------------------------------------------------
+    public async findByHash(tokenHash: string): Promise<ApiKeyRecord | null> {
+        return this.entityManager.fork().findOne(ApiKeyRecord, { tokenHash });
+    }
+}
+
+// This: the record finds itself, in the entity manager that the caller is working in.
+export class ApiKeyRecord {
+
+    // =================================================================================================================
+    // CLASS
+    // =================================================================================================================
+    // -----------------------------------------------------------------------------------------------------------------
+    // the key with the hash of the secret, null when there is none
+    public static async findByTokenHash(entityManager: EntityManager, tokenHash: string): Promise<ApiKeyRecord | null> {
+        return entityManager.findOne(ApiKeyRecord, { tokenHash });
+    }
+    // ...
+}
+
+// ...and the service owns the unit of work.
+public async revoke(actor: Identity, keyId: string): Promise<void> {
+    const entityManager: EntityManager = this.entityManager.fork();
+    const key: ApiKeyRecord | null = await ApiKeyRecord.findById(entityManager, keyId);
+    // ...
+    await key.delete(entityManager);
+}
+~~~
+
+Reasoning: the class, how it is stored (rule 12) and how it is found then live in one file, and a query is found by
+the name of what it returns rather than by guessing which repository holds it. Handing the entity manager in, instead of
+each method forking its own, makes the caller decide what is one unit of work, so that an operation that writes several
+records can be made atomic by opening one transaction around it.

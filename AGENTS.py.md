@@ -900,3 +900,35 @@ A test file teaches one part of the system in order, the way a user guide would:
 The test tree mirrors the source tree: tests for `src/bullpen_sec_master/` live in the test package `tests/bullpen_sec_master/` (with its own `conftest.py`). Keep `tests/__init__.py` so the test package is imported as `tests.bullpen_sec_master` and never shadows the real `bullpen_sec_master`.
 
 Keep the calls under test visible in the test body. A test helper earns its place only if it adds something a reader would otherwise have to reconstruct (several calls combined into one named question, e.g. `_get_contract_id()` resolving a name and then reading the synthetic's leg). A helper that only forwards to one call with fewer arguments hides the API the guide is supposed to teach: inline it (rule 17 applied to tests).
+
+## 42. An entity that has a table of its own gets its own file
+
+An ORM entity — a class that is mapped to a table of its own — lives in its own file, named after the class in snake_case (`UserGroupRecord` in `user_group_record.py`), even when it is a small satellite of another entity. Rule 8 lets small supporting classes live in the file of the domain class they support, but an entity is not one of them: it is a table, with columns, keys, indexes and migrations of its own, and someone looking for a table should find it by name without opening the files of other entities.
+
+```
+# Not this: four tables in one file
+core/group_record.py          # GroupRecord, UserGroupRecord, ProviderGroupRecord, GroupMappingRecord
+
+# This: one file per table
+core/group_record.py          # GroupRecord
+core/user_group_record.py     # UserGroupRecord
+core/provider_group_record.py # ProviderGroupRecord
+core/group_mapping_record.py  # GroupMappingRecord
+```
+
+Classes that are not mapped to a table (pydantic models, `NamedTuple`s, value types such as the settings an entity is turned into) are not entities, and stay under rule 8.
+
+## 43. Queries against an entity are static lookup methods on the entity class
+
+Every query against an entity's table — a select, a count, a bulk update or delete — is a `@staticmethod` in the CLASS half of the entity's class, taking the session first, and named for what it returns: `get_by_<keys>` for at most one entity, `get_all_<...>` for a list, `count_<...>`, `delete_<...>`. Callers never build a `select(...)` or `delete(...)` for an entity themselves, and there is no repository or DAO class wrapping the entity's queries: it would only forward them (rule 17), and it would put the queries somewhere other than the entity that someone is looking at.
+
+```python
+# Not this: the query is built where it is used, or in a class beside the entity
+user: UserRecord | None = session.scalars(select(UserRecord).where(UserRecord.username == name)).first()
+user: UserRecord | None = user_repository.find_by_username(name)
+
+# This: the entity answers questions about itself
+user: UserRecord | None = UserRecord.get_by_issuer_and_username(session, issuer, name)
+```
+
+A query that returns a value made from the entity rather than the entity (a count, a list of names, a pydantic settings object) is still a static method of the entity. Adding a new object to the session is not a query and needs no method; an instance that is saved with a flush, so that a violated constraint shows at once, has an instance method `save(session)`. Which entity a query belongs to is the one whose table it reads or writes; a query that joins tables lives on the entity that the caller starts from.

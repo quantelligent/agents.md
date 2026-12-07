@@ -109,19 +109,19 @@ async function handleReleaseGet(req: Request, res: Response) {
 // This: same branches, same order, but each one assigns instead of returning
 async function handleReleaseGet(req: Request, res: Response): Promise<Response> {
     const target = parseRelativeMavenPath(...);
-    let response: Response;
+    let result: Response;
     if (!target) {
-        response = invalidResponse(res);
+        result = invalidResponse(res);
     }
     else if (target.kind === "metadata") {
         ...
-        response = sendXmlOrChecksum(...);
+        result = sendXmlOrChecksum(...);
     }
     else {
         const buffer = await ...;
-        response = buffer ? sendBufferOrChecksum(...) : res.status(404).json({ error: "not_found" });
+        result = buffer ? sendBufferOrChecksum(...) : res.status(404).json({ error: "not_found" });
     }
-    return response;
+    return result;
 }
 ```
 
@@ -275,7 +275,7 @@ lifecycle state.
 // Not this:
 function beginTransaction(files: Array<Record<string, any>>): string {
     // ...
-    return transactionId;
+    return result;
 }
 
 // This:
@@ -287,7 +287,7 @@ type DeclaredFile = {
 
 function beginTransaction(files: DeclaredFile[]): string {
     // ...
-    return transactionId;
+    return result;
 }
 ~~~
 
@@ -343,7 +343,7 @@ Within the class body, members appear in this order:
 2. Static methods
 3. Instance fields
 4. Constructor
-5. Other instance methods, while preserving the helper-before-caller rule below
+5. Other instance methods, in the order that rule 14 gives (static methods follow the same order among themselves)
 
 ~~~typescript
 export class StoreClient {
@@ -372,23 +372,36 @@ export class StoreClient {
 Data-only classes whose bodies are just field declarations may omit the blank line. The layout rules matter for behavior
 classes, where the body has sections to organize.
 
-## 14. A helper goes next to its near-exclusive caller
+## 14. Entry points first, helpers below what calls them
 
-When a method exists mainly to be called by one other method in the same class, place its definition immediately before
-that caller. Do not let unrelated methods sit between them.
+After the constructor come the class's entry points: the public methods that other code calls to use the class, which
+are the reason that it exists. Public methods come before private ones (a protected method that a base class or a
+subclass calls counts as public here). Below the public methods, the private methods follow in the order in which they
+are first called: a helper comes after its caller, followed by the helpers that only it uses, before its caller's next
+helper. Read from the top down, the class then follows its calls, as rule 5 does for the functions of a file.
 
-If a caller uses several such helpers in sequence, order the helper definitions to match the call sequence, ending with
-the caller itself.
+Exception: when each public method has private helpers of its own, which nothing else uses, each public method may be
+followed directly by its own helpers, before the next public method: `a()`, then the helpers of `a`, then `b()`, then
+the helpers of `b`.
 
 ~~~typescript
-private async uploadFile(...): Promise<DeclaredFile> {
-    // ...
-}
+// Not this: the helpers first, and the entry point at the bottom.
+private async recognize(request: express.Request): Promise<AuthenticatedRequest<Actor> | null> { ... }
+private refuse(request: express.Request, response: express.Response, status: number, error: string): void { ... }
+private async handle(request: express.Request, response: express.Response, next: NextFunction) { ... }
+public createRequestHandler(): express.RequestHandler { ... }
 
-async uploadFiles(...): Promise<DeclaredFile[]> {
-    // calls uploadFile in a loop
-}
+// This: the entry point, then what it calls, in the order in which it calls it.
+public createRequestHandler(): express.RequestHandler { ... }
+private async handle(request: express.Request, response: express.Response, next: NextFunction) { ... }
+private async recognize(request: express.Request): Promise<AuthenticatedRequest<Actor> | null> { ... }
+private bearerOf(request: express.Request): string | null { ... }
+// ...
+private refuse(request: express.Request, response: express.Response, status: number, error: string): void { ... }
 ~~~
+
+Reasoning: a reader opens a class to learn what it does, and its entry points say that. A helper makes sense once the
+call that needs it has been read, and the helpers then come in the order in which the code runs them.
 
 ## 15. A step of a caller-driven lifecycle never performs another step on its own
 
@@ -405,9 +418,9 @@ async uploadFiles(files: Map<string, Buffer>): Promise<CommitResponse> {
 
 // This: uploadFiles performs only the upload step.
 async uploadFiles(transactionId: string, files: Map<string, Buffer>): Promise<DeclaredFile[]> {
-    const uploaded: DeclaredFile[] = [];
+    const result: DeclaredFile[] = [];
     // upload files without committing or aborting
-    return uploaded;
+    return result;
 }
 ~~~
 
@@ -1115,6 +1128,9 @@ public readonly isLocalEnabled: boolean;
 public async isSecretPresent(provider: OidcProviderJson): Promise<boolean> { ... }
 ~~~
 
+The local variable that a function returns is the one exception: rule 50 names it `result`, whatever its type, since
+the name of the function already asks the question.
+
 ## 40. A record class reads and writes its own rows; nothing else queries the entity manager
 
 Every database read and write of an ORM entity (a record class with an `EntitySchema`, rule 12) is a method of that
@@ -1122,22 +1138,35 @@ class. Code outside the class never calls the entity manager's `find`, `findOne`
 `nativeUpdate`, `nativeDelete`, `persist` or `flush` for it, and there is no separate repository class that holds the
 queries of one record or of several.
 
-- Finding, listing, counting and creating rows are **static methods** in the `CLASS` section (rule 38): `findById`,
-  `findByTokenHash` (null when there is none), `listByUser`, `listAll`, `create` (builds the record, inserts it and
-  returns it). Changing or removing a record that was loaded is an **instance method**: `key.markUsed(...)`,
-  `key.delete(...)`.
-- Each of these methods takes the `EntityManager` that the caller is working in as its **first parameter**.
-- The methods **never fork the entity manager and never start a transaction**. A method that writes runs its statement
-  right away. The unit of work belongs to the caller: a service operation forks the entity manager once
-  (`this.entityManager.fork()`), or opens `transactional(...)` when its writes must happen together, and passes that
-  one entity manager to every record method that it calls.
+- Finding, listing, counting and creating records are **static methods** in the `CLASS` section (rule 38):
+  `findById`, `findByTokenHash` (null when there is none), `listByUser`, `listAll`, `create` (rule 41). Changing or
+  removing a record that was loaded is an **instance method**: `key.markUsed(at)`, `key.delete(entityManager)`.
+- The static methods, and an instance method that needs it (such as `delete`, which removes the record from the entity
+  manager), take the `EntityManager` of the caller's transaction as their **first parameter**.
+- The methods **never fork the entity manager, never start a transaction and never flush**. The transaction belongs to
+  the entry point of the operation (rule 43), which passes its entity manager down to every record method. A record
+  lives in that transaction: what it changes is stored when the transaction commits, and a record that has left its
+  transaction, such as one that a handler read for its page, is only read.
+- Within the class, a method that needs records that another of its methods already finds calls that method, rather
+  than querying for them again: `missingNames` calls `listByNames`, so that each query is written once.
 - A query that involves several tables goes on the record that it returns, or that it is about, and may call the static
-  methods of the others.
-- What a record is for, such as when a key counts as expired or whether a use is worth noting, stays in the service.
-  The record's methods only find and store rows.
+  methods of the others. A change to many records, such as deleting the expired logins, is a static method that finds
+  them and removes or changes them in the caller's transaction. It never runs `nativeDelete`, `nativeUpdate`, `insert`
+  or `upsert`: such a statement runs at once and does not see the records that the transaction made and has not stored
+  yet, so a record made earlier in the same transaction would survive a delete that should have removed it.
+- Everything that concerns one kind of record is a method of its class: finding, making, changing and removing it,
+  what makes a value of its own fields valid (a static method that checks or cleans it, such as
+  `RoleRecord.sanitizeRoleNames`, which throws an error that the person can read), and what a record of it means
+  (when a key counts as expired, whether a use is worth noting).
+- A **service** class exists only for operations that work across several kinds of record, such as putting a user in
+  roles that are checked first, or removing a role together with what refers to it, or that combine records with
+  something outside the database: the server's policy, a provider, a repository, the configuration. An operation
+  that touches one kind of record only is a method of that record, called directly by the entry point, not passed
+  through a service.
 
 The entity manager itself appears in two places only: the code that opens the database and registers the schemas, and
-the services, which only `fork()` it or open `transactional(...)` on it and hand it on.
+the entry points (rule 43), which only open `transactional(...)` on it and hand on the entity manager that it gives
+them.
 
 ~~~typescript
 // Not this: a repository with a method per query, which forks for each call, so two writes are never one unit of work.
@@ -1149,7 +1178,7 @@ export class ApiKeyRepository {
     }
 }
 
-// This: the record finds itself, in the entity manager that the caller is working in.
+// This: the record finds itself, in the transaction that the caller is working in.
 export class ApiKeyRecord {
 
     // =================================================================================================================
@@ -1163,16 +1192,633 @@ export class ApiKeyRecord {
     // ...
 }
 
-// ...and the service owns the unit of work.
-public async revoke(actor: Identity, keyId: string): Promise<void> {
-    const entityManager: EntityManager = this.entityManager.fork();
+// ...and the service works in the transaction that its entry point opened (rule 43).
+public async revoke(entityManager: EntityManager, actor: Identity, keyId: string): Promise<void> {
     const key: ApiKeyRecord | null = await ApiKeyRecord.findById(entityManager, keyId);
     // ...
-    await key.delete(entityManager);
+    key.delete(entityManager);
 }
 ~~~
 
 Reasoning: the class, how it is stored (rule 12) and how it is found then live in one file, and a query is found by
-the name of what it returns rather than by guessing which repository holds it. Handing the entity manager in, instead of
-each method forking its own, makes the caller decide what is one unit of work, so that an operation that writes several
-records can be made atomic by opening one transaction around it.
+the name of what it returns rather than by guessing which repository holds it. A record is part of a unit of work: it
+is loaded, changed and stored together with the others that the same operation touches, so the operation opens the
+transaction and the records work inside it, and what it changed is stored all at once or not at all.
+
+## 41. A record is made only by its own `create`, and stored when its transaction commits
+
+A record class (rule 40) manages its own lifecycle, and the entity manager's unit of work stores it: MikroORM keeps
+track of the records that a transaction loaded or made, and when the transaction commits it inserts the new ones and
+updates, in each changed one, exactly the fields that changed. There is no `save()`, and no `upsert` or `nativeUpdate`
+of a single record.
+
+- A record is made only by its static `create(entityManager, input)`, which builds it, `persist`s it in the
+  transaction and returns it. Its row is inserted when the transaction commits; a row with the same key makes the
+  commit fail, and nothing is overwritten. Records that belong to it, such as the packages of a release, are made by
+  the same `create`. Code outside the class never calls the record's constructor.
+- A record is changed by assigning its fields, in the transaction that loaded or made it; the commit stores them.
+  Nothing is said to the entity manager. When several fields must change together, or a change has a rule of its own,
+  such as a run that ends with its status and the time it ended, the change is an **instance method named after it**
+  (`run.succeed()`), so that no caller sets one field of the pair without the other.
+- When a record has to be assembled, or checked, over several steps before it may exist, a **builder** collects its
+  fields, and the builder's last step calls `create`. Whatever needs to look at the record before then, such as a check
+  of the whole configuration with a new repository in it, takes a type that both the record and the builder provide,
+  never a record that is not in a transaction. A change that must be checked before it is made works the same way: a
+  builder started from the record, and then one method of the record that makes the change.
+- A record that something follows in memory for longer than one transaction, such as a run of a process that goes on
+  for minutes, is two objects made from the same input: the **live** one (`ProcessRun.live(input)`), which is changed
+  in memory and handed to whatever watches it, and the record (`create`), which never leaves its transaction. At each
+  event the live one is changed, and then, in a transaction of its own, the record is found again and changed by the
+  same method with the same time (`run.start(at)`, `stored.start(run.startedAt)`). Methods that change such a record
+  take the time instead of reading the clock, so that the two agree.
+
+~~~typescript
+// Not this: a record built outside its class, and stored by writing all of it back.
+let user: UserRecord | null = await UserRecord.findByIssuerAndSubject(entityManager, issuer, subject);
+
+if (user === null) {
+    user = new UserRecord({ ... });
+}
+else {
+    user.displayName = identity.displayName;
+    user.email = identity.email;
+}
+
+user.lastLoginAt = now;
+await user.save(entityManager);
+
+// This: the record is made by create, and the transaction stores it and what was changed in it.
+let user: UserRecord | null = await UserRecord.findByIssuerAndSubject(entityManager, issuer, subject);
+
+if (user === null) {
+    user = UserRecord.create(entityManager, { ... });
+}
+else {
+    user.displayName = identity.displayName;
+    user.email = identity.email;
+}
+
+user.lastLoginAt = now;
+~~~
+
+Reasoning: a `save()` that writes the whole object leaves it to every caller to remember to call it, and writes back
+fields that were read before someone else changed them, such as an account that an administrator disabled in the
+meantime. The unit of work stores only what changed, at the one moment the operation is done.
+
+## 42. A `return` returns a value; it does no work
+
+What follows `return` is a variable, or a short expression that fits on the line. It never holds a function body: not
+a callback, a closure, or `new Promise((resolve) => { ... })`. When the work has to run inside something else (a lock,
+a transaction, `Promise.all`), it goes in a named method or function, the result of the call that wraps it goes into a
+typed variable (rule 8), and the variable is returned. A one-line arrow that only calls the named method, such as
+`() => this.addWhileExclusive(actor, input)`, is how the method is handed over, not work, and is fine. A function that
+makes a function, such as a middleware, assigns it to a named constant and returns that.
+
+An object or array literal is data, not work, and may follow `return` across several lines, laid out as rule 32 says.
+
+~~~typescript
+// Not this: the whole operation is a closure inside the return.
+public async add(actor: Actor, input: ConfigRepositoryInput): Promise<ConfigRepositoryRecord> {
+    return this.repositorySync.runExclusive(async () => {
+        // forty lines, with a try, a catch and a return of their own
+    });
+}
+
+// This: the work is a method with a name, and the return returns its result.
+public async add(actor: Actor, input: ConfigRepositoryInput): Promise<ConfigRepositoryRecord> {
+    const result: ConfigRepositoryRecord = await this.repositorySync.runExclusive(
+        () => this.addWhileExclusive(actor, input),
+    );
+
+    return result;
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+// adds the repository, while no other change to the config repositories runs
+private async addWhileExclusive(actor: Actor, input: ConfigRepositoryInput): Promise<ConfigRepositoryRecord> {
+    // the forty lines
+}
+~~~
+
+Reasoning: a closure inside a return hides the real work of the method in an argument, shows up in a stack trace and
+in the debugger as an anonymous frame, and leaves no place to see what it produced before the method hands it on. A
+named method has a name to break on and to read in a trace, and the variable shows the result. Rule 4's single return
+is not met by moving every return into a closure that the one return hands back.
+
+## 43. The entry point of an operation opens its transaction; nothing below it does
+
+A transaction (rules 40 and 41) is opened where an operation enters the program, and nowhere below: an HTTP handler, a
+command of a command-line tool, a step of starting the server, a timer, or an event of work that goes on in the
+background (a run that starts a step). The entry point opens one `entityManager.transactional(...)` and passes the
+entity manager that it gives to what it calls. A service operation takes that entity manager as its **first
+parameter** and hands it on to every record method and every other service operation that it calls. Services never
+open a transaction, fork or flush, so a service does not hold the entity manager at all.
+
+- **One transaction, not nested.** Nothing that runs inside a transaction opens another: a method that works inside
+  its caller's transaction takes its entity manager instead. A nested transaction needs a reason that is written
+  beside it.
+- **The entry point decides what is one unit of work**: a handler that changes a group and then shows the page again
+  makes the change and reads what the page shows in the same transaction, and renders the page after it commits.
+- **A response is written after the transaction commits.** Rendering a page, streaming a file or sending a response
+  happens outside the transaction: on SQLite, which has one connection, a transaction that is held while a response is
+  written holds up every other request.
+- **Slow work and work that outlives the entry point run outside any transaction**: waiting on another machine (fetching
+  a git repository, asking a package repository for its versions) or starting a deployment. The entry point reads what
+  it needs in one transaction, does the work, and stores the result in another; each such split is written beside it.
+  Work that is started inside a transaction inherits it, and fails once it has committed.
+- **A lock is taken before the transaction, never inside it.** When operations are made one at a time with a lock in
+  the program (a mutex, a queue), the entry point takes the lock first and opens the transaction inside it. A
+  transaction that waits for a lock can hold the database's only connection while the holder of the lock waits for it.
+- **Background work is its own entry point at each event.** A run that goes on after the request that started it
+  opens a transaction for each thing that happens to it (rule 41's live records).
+
+~~~typescript
+// Not this: the service opens the transaction, so the handler cannot put two operations in one unit of work.
+public async changeDescription(actor: Identity, name: string, description: string): Promise<void> {
+    await this.entityManager.transactional(async (entityManager: EntityManager): Promise<void> => {
+        // ...
+    });
+}
+
+// This: the handler is the entry point; the service works in the transaction that it is given.
+public async changeDescription(
+    entityManager: EntityManager,
+    actor: Identity,
+    name: string,
+    description: string,
+): Promise<void> {
+    const group: GroupRecord | null = await GroupRecord.findByName(entityManager, name);
+    // ...
+}
+
+router.post("/description", async (request: express.Request, response: express.Response) => {
+    const model: GroupsModel = await entityManager.transactional(async (inner: EntityManager): Promise<GroupsModel> => {
+        await groups.changeDescription(inner, actor, name, description);
+
+        return this.modelOf(inner, actor);
+    });
+
+    this.send(response, "groups", model);
+});
+~~~
+
+Reasoning: only the entry point knows what one unit of work is, what else it will do with the same data, and whether
+it must answer or start something that outlives it, so it is the one place that can decide where a transaction begins
+and ends. A service that opens its own transaction makes that decision for every caller, and cannot be combined with
+another operation into one.
+
+## 44. A name says what its value is; it is never shortened into the name of another concept
+
+A variable, field or parameter that holds an instance of a class is named after the class, in lower camel case:
+`authSettingsService: AuthSettingsService`, `groupService: GroupService`, `ruleService: RuleService`. The name may be
+shorter than the class only when the shorter name still means exactly that thing, and nothing else in the code is
+called by it (`database: Database` for a `Database`).
+
+A name is never shortened into the name of another concept of the code. A service is not named after the data that it
+manages: `settings` for an `AuthSettingsService`, when the settings themselves (`AuthSettingsJsonType`, the records
+that keep them) are a thing of their own; `rules` for a `RuleService`, when the rules are `GrantRuleJsonType[]`;
+`groups` for a `GroupService`, when the groups are `GroupRecord`s. A reader who meets `settings.change(...)` cannot tell
+whether it changes the settings or asks a service to, and the same name then means two things in one file.
+
+~~~typescript
+// Not this: "settings" is the service, and the settings are something else.
+const settings: AuthSettingsService = this.deployServer.authSettings;
+const current: AuthSettingsJsonType = await settings.current(entityManager);
+
+// This: the name says what it holds.
+const authSettingsService: AuthSettingsService = this.deployServer.authSettingsService;
+const settings: AuthSettingsJsonType = await authSettingsService.current(entityManager);
+~~~
+
+The same holds for fields that hold collaborators (`this.groupService`, not `this.groups`), for the getters and
+properties that expose them (`deployServer.authSettingsService`), and for collections, which are the plural of what
+they hold (`providers: OidcProviderSettings[]`, `providerViews: ProviderView[]`).
+
+A name is the noun for what it holds, narrowed by an adjective when there are several of a kind in one place
+(`wantedRoles`, `currentUserRoles`, `sanitizedRoleNames`), never the adjective alone (`wanted`, `current`, `kept`,
+`cleaned`, `existing`). An adjective says how a value was picked or what was done to it, not what it is, and a reader
+has to find the declaration to learn whether `kept` holds roles, their ids or their names.
+
+~~~typescript
+// Not this: what was wanted, and what was kept, only shows in the annotations.
+const wanted: Set<string> = new Set(roles.map((role) => role.id));
+const current: UserRoleRecord[] = await entityManager.find(UserRoleRecord, { userId });
+const kept: Set<string> = new Set();
+
+// This:
+const currentUserRoles: UserRoleRecord[] = await entityManager.find(UserRoleRecord, { userId });
+const unchangedRoles: Set<RoleRecord> = new Set();
+~~~
+
+The local variable that a function returns is the one exception: rule 50 names it `result`, whatever its class.
+
+## 45. Environment variables are read at the edge, by the program's entry point
+
+Reading an environment variable (`process.env.X`), naming a variable as a constant or a string, choosing its default,
+and resolving it against a command-line flag all belong to the entry point of the program (`Main.ts`, a command-line
+tool) and to the configuration that only it uses, which sits beside it at the root of the source tree (rule 29). A
+library, a layer below the entry point, or a domain class takes already-resolved values as parameters: a folder, a
+port, a list of settings. It never touches `process.env`, never holds the name of a variable, and never reads a file of
+settings on its own; it works the same whether it is driven by a program, a test, or another program that embeds it.
+
+~~~typescript
+// Not this: the library reads the environment itself, with the name of the variable and its default.
+export class AuthService {
+
+    // -----------------------------------------------------------------------------------------------------------------
+    constructor() {
+        this.authDirectory = process.env.YARDDOG_AUTH_DIRECTORY ?? "yarddog-data/auth";
+    }
+}
+
+// This: the entry point's configuration owns the variable, its default and its precedence; the library takes a path.
+export class DeployServerConfig {
+
+    // -----------------------------------------------------------------------------------------------------------------
+    public static fromEnvironment(environment: NodeJS.ProcessEnv): DeployServerConfig {
+        const authDirectory: string = environment.YARDDOG_AUTH_DIRECTORY?.trim() || "yarddog-data/auth";
+        // ...
+    }
+}
+
+// Main.ts, the only place that hands process.env to anything
+const config: DeployServerConfig = DeployServerConfig.fromEnvironment(process.env);
+const authService: AuthService = new AuthService(config.authDirectory, policy);
+~~~
+
+Handing the environment on to a child process unchanged (`spawn(command, { env: process.env })`) is not reading a
+setting, and is fine anywhere that starts processes.
+
+Reasoning: an environment variable is an input of a program, not of a library. When only the entry point reads them,
+the variables that a program depends on are listed in one place, renaming or replacing one with a flag or a file
+changes one file, and the code below can be embedded in another program, or driven from a test, without setting up
+an environment for it.
+
+## 46. One concept, one type
+
+Before declaring a new class, type or interface, look for one that already stands for the same thing, and use or extend
+it. Two types that share most of their fields, or that are converted one into the other field by field, are one
+concept and must be one type. A type that only pairs two others (`{ x, session }`) is not declared again at each layer:
+the layers pass the same one.
+
+A second type for a concept is allowed only where a boundary demands it, and then it is named after the concept with a
+suffix that says which boundary:
+
+- `ThingRecord`: as stored (rule 40);
+- `ThingJsonType`: as a document or on the wire (rule 12);
+- `ThingView`: as a page shows it;
+- `ThingInput`: as a form or a request enters it.
+
+Any other new type says in its comment which existing type it is not, and why that one cannot serve.
+
+~~~typescript
+// Not this: three pairs of "something and its login", one for each layer, and a login made with its secret apart.
+export type Login = { token: string; session: SessionRecord };
+export type AuthenticatedRequest = { identity: Identity; session: SessionRecord };
+export type RequestAuth = { actor: Actor; session: SessionRecord | null };
+
+// This: the record of a login carries the secret that it was made with, and one pair serves every layer.
+const session: SessionRecord = SessionRecord.create(entityManager, input);
+cookiesModule.setSessionCookie(request, response, session);
+
+export type AuthenticatedRequest<TIdentity extends Identity = Identity> = {
+    identity: TIdentity;
+    session: SessionRecord | null;
+};
+~~~
+
+Reasoning: every near-duplicate is one more name that a reader must hold in mind, together with how it differs from its
+twin. The differences are usually accidental (a field added to one and not to the other), and a conversion between
+twins hides where a value really comes from.
+
+## 47. A record's key is a generated id, never a name
+
+Every record that people create or name has a generated `id` (a UUID) as its primary key. Names, labels and other
+values that a person chooses, or may want to change, are ordinary columns, with a unique index where they must be
+unique. Other records refer to it by its `id`, never by its name, so that renaming it changes one field and nothing that
+refers to it. A record that joins two others has an `id` of its own and a unique index on the pair, not a key built by
+gluing their values together (`${userId}/${role}`).
+
+Keys that the code itself defines, such as the name of a permission that the program declares, and hashes of secrets,
+are not names, and may be keys.
+
+~~~typescript
+// Not this: the name is the key, so every record that refers to the role holds the name, and a rename rewrites them.
+properties: {
+    name: {
+        type: "string",
+        primary: true,
+    },
+}
+
+// This: the key is generated, the name is a unique column, and the records that refer to the role hold its id.
+properties: {
+    id: {
+        type: "string",
+        primary: true,
+    },
+    name: {
+        type: "string",
+        unique: true,
+    },
+}
+~~~
+
+Reasoning: a name is data that people choose and correct, and a key is how the database ties records together. Making
+one value do both means that a rename either is forbidden or has to find and rewrite every record that refers to the
+old name, and that a key built from names breaks when any of them changes.
+
+## 48. A method that makes something is named `create` and what it makes
+
+A function or method that builds a new object and hands it back, such as a request handler, a router or a client, is
+named `create<Thing>`, where `<Thing>` is the name of the type that it returns: `createRouter(): express.Router`,
+`createRequestHandler(): express.RequestHandler`. The name is that of a type that exists, not one made up for the
+occasion: Express has no `RouteHandler`, so a method that makes the handler of a route is `createRequestHandler` too.
+A record's own `create` (rule 41) is the one exception, since its class already names the thing.
+
+It is never named after the category that what it returns belongs to (`middleware()`, `handler()`, `factory()`), and
+never with a bare noun, which reads as something that the object already holds: a reader of `gate.middleware()` cannot
+tell that every call makes a new function, nor what kind of thing comes back. Nor is it named with another verb, such
+as `route(...)`, that hides that it makes something.
+
+A method named with a noun returns something that already exists, or a value worked out from what exists, without
+making anything new that lives on: `current()`, `rowOf(role)`, `token`. Every other method is named with a verb that
+says what it does.
+
+~~~typescript
+// Not this:
+public middleware(): express.RequestHandler { ... }
+protected route(
+    work: (request: express.Request, response: express.Response) => Promise<void>,
+): express.RequestHandler { ... }
+
+// This:
+public createRequestHandler(): express.RequestHandler { ... }
+protected createRequestHandler(
+    work: (request: express.Request, response: express.Response) => Promise<void>,
+): express.RequestHandler { ... }
+~~~
+
+Reasoning: the name is what the reader sees at the call site. `create` says that a new object is made at each call, and
+the type in the name says what to expect from it, without opening the method.
+
+## 49. A type is named for what it holds, never after a type that it is not
+
+A type, interface or class is named for what its values are or hold. A name built on the name of another type
+(`AuthenticatedRequest`, `ParsedResponse`, `SafeRouter`) says that the new type is that type, a kind of it, or a
+wrapper around one, and is used only when that is true: it extends the other type, or holds one as its main part. This
+matters most for the types of frameworks and of the standard library (`Request`, `Response`, `Router`, `Error`), whose
+names readers know already and will take at their word without checking.
+
+Nor is a type named after the situation that it comes from, such as "after authenticating a request", instead of what
+it holds. A type that only pairs two others names both of them (`IdentityAndLoginSession`), as rule 46 lets it.
+
+~~~typescript
+// Not this: it is no request, and does not extend one.
+export type AuthenticatedRequest = {
+    identity: Identity;
+    loginSession: LoginSessionRecord | null;
+};
+
+// This:
+export type IdentityAndLoginSession = {
+    identity: Identity;
+    loginSession: LoginSessionRecord | null;
+};
+~~~
+
+Reasoning: a reader takes the name of a type as a claim about what it is. A name borrowed from a type they know carries
+that type's meaning to every place where it is used, and the reader learns otherwise only by opening its declaration.
+
+## 50. The local variable that a function returns is named `result`
+
+When a function or method returns a local variable, as rule 4's single return and rule 42's typed variable make the
+usual case, that variable is named `result`. This takes precedence over rule 39 (booleans named as questions) and rule
+44 (a variable named after its class): the name of the function and the annotation of the variable (rule 8) already say
+what it holds, and `result` says the one thing that they do not, that this is what the function hands back. A function
+that builds its answer step by step, in a loop or across branches, names what it builds `result` too, from its
+declaration on.
+
+A `result` that is built up (assigned in branches, or a collection that is filled in) is declared at the top of the
+body, below the guards, and above any work that goes into it, including the locals that it is computed from: the
+first thing that the function says after its preconditions is what it is going to hand back. A guard is anything that
+only checks a precondition and throws when it does not hold: an `if` that throws, and a call that does nothing else
+(`this.requireKnownTarget(targetId)`, or a permission check in the layer that incorporates authorization, rule 55),
+along with the locals that a guard needs. A `result` that is one expression of
+values that have to be worked out first is declared where they are ready.
+
+~~~typescript
+// Not this: which of the locals is the answer only shows at the return.
+private async recognize(request: express.Request): Promise<IdentityAndLoginSession<TIdentity> | null> {
+    let identityAndLoginSession: IdentityAndLoginSession<TIdentity> | null = null;
+    const bearer: string | null = this.bearerOf(request);
+    // ...
+    return identityAndLoginSession;
+}
+
+// This: the result first, then the work that goes into it.
+private async recognize(request: express.Request): Promise<IdentityAndLoginSession<TIdentity> | null> {
+    let result: IdentityAndLoginSession<TIdentity> | null = null;
+    const bearer: string | null = this.bearerOf(request);
+    // ...
+    return result;
+}
+~~~
+
+There is no local to name when a function returns a parameter or a field as it is, or an object or array literal (rule
+42). Such a function should hardly ever be written, and when one is, no local is added only to be called `result`.
+
+Reasoning: the returned variable then has the same name in every function, so a reader follows every assignment to the
+answer, through every branch, without first working out which local it is.
+
+## 51. A constant's name says what kind of value it holds
+
+A module or static constant is named for what its value is, not only for what the value is about. When the bare noun
+would name a different thing, the name adds the word that says what kind of value it holds:
+
+- a regular expression ends in `_REGEXP`: `ROLE_NAME_REGEXP`, not `ROLE_NAME`, which reads as the name of a role;
+- a number of things ends in `_COUNT`, or starts with `MAXIMUM_` or `MINIMUM_`: `LISTED_DEPLOYMENT_COUNT`, not
+  `LISTED_DEPLOYMENTS`, which reads as the deployments themselves;
+- an amount of time or of size ends in its unit: `INVITE_HOURS`, `MAXIMUM_LOG_BYTES`;
+- a lookup names both sides: `HTTP_STATUS_BY_REASON: Record<string, number>`, not `STATUSES`.
+
+~~~typescript
+// Not this: the name of a role, by the look of it.
+const ROLE_NAME: RegExp = /^[a-z0-9][a-z0-9:_.-]{0,63}$/;
+
+// This:
+const ROLE_NAME_REGEXP: RegExp = /^[a-z0-9][a-z0-9:_.-]{0,63}$/;
+~~~
+
+Reasoning: a constant is read far from its declaration, where its annotation cannot be seen, so its name is all that
+the reader has. A name that reads as another kind of value misleads at every place where it is used. This is rule 44
+for constants: their name says what their value is.
+
+## 52. A primitive value is named for the piece of information that it carries
+
+When a string, a number or a list of them stands for a thing that has a type of its own (a role, a user, a provider, a
+credential), its name says which piece of that thing it carries: `roleNames: string[]`, `userId: string`,
+`providerName: string`, `credentialName: string`. The bare noun (`roles`, `user`, `provider`) is kept for values of the
+thing's own type. A method is named the same way, after what it takes and gives: `cleanRoleNames(roleNames: string[])`,
+not `cleanRoles(roles: string[])`.
+
+This covers parameters, fields, properties, local variables and the names of methods, and, as rule 39 does, the names
+that cross a boundary: the fields of JSON documents, of forms, and the properties that a template reads.
+
+~~~typescript
+// Not this: by its name, it cleans a list of roles.
+public static cleanRoles(roles: string[]): string[] { ... }
+
+// This:
+public static cleanRoleNames(roleNames: string[]): string[] { ... }
+~~~
+
+Reasoning: a name that reads as an object promises the object's fields and methods, so every reader has to find out
+that it is only a name or an id, and which of the two: a provider's name and its id are both strings, and mean
+different things.
+
+## 53. A chain of operations on a collection is its own statement, not part of a loop or a condition
+
+Operations on a collection (`map`, `filter`, `flatMap`, `sort`, `slice`, a copy into a new array or set) may be chained,
+one operation per call. The chain is a statement of its own: its result goes into a named, typed local (rule 8), and the
+loop or the condition that needs it uses that name. The header of a `for` loop then says only what it walks over, and
+the name of the local says what that is, which the chain alone leaves the reader to work out.
+
+Iterating a container as it is (`map.entries()`, `Object.entries(value)`) is not a chain, and stays in the header.
+
+~~~typescript
+// Not this: the loop's header builds what it walks over.
+for (const roleName of roleNames.map((item) => item.trim()).filter((item) => item !== "")) {
+    // ...
+}
+
+// This:
+const trimmedRoleNames: string[] = roleNames.map((item) => item.trim()).filter((item) => item !== "");
+
+for (const roleName of trimmedRoleNames) {
+    // ...
+}
+~~~
+
+Reasoning: a loop header is read as "for each of these". When it also filters, maps and sorts, the reader has to take
+the expression apart before knowing what the loop is about, and the intermediate result has no name.
+
+## 54. No query per item of a list
+
+When code needs related data for each record of a list that came from a query, it reads that data for the whole list
+in one query (`$in` on the ids, or a count grouped by id), and matches it up in memory through a `Map` keyed by id. It
+never queries once for each item, which includes calling a method that queries (such as `roleNamesOf(user.id)`) inside
+a loop or a `map`. The record class gets a method for the whole list, beside the one for one record:
+`UserRoleRecord.roleNamesByUser(entityManager, userIds): Promise<Map<string, string[]>>`.
+
+~~~typescript
+// Not this: one query for the users, and then one for each of them.
+for (const user of users) {
+    result.push(await this.summaryOf(entityManager, user, await UserRoleRecord.roleNamesOf(entityManager, user.id)));
+}
+
+// This: two queries, however many users there are.
+const roleNamesByUser: Map<string, string[]> = await UserRoleRecord.roleNamesByUser(entityManager, userIds);
+
+for (const user of users) {
+    result.push(this.summaryOf(user, roleNamesByUser.get(user.id) ?? []));
+}
+~~~
+
+Reasoning: the time that a page takes then stays the same as the data grows. A query for each item cannot be seen with
+ten rows in a test, and makes the page wait on the database once for each row in use.
+
+## 55. Authorization is checked in the layer that incorporates it
+
+Each program decides in which layer authorization is incorporated: the domain layer (services that know who is
+calling), or a layer of entry points, such as the web pages and the api, the command-line tool, or a scheduler. The
+checks are made in that layer, at the points where calls come into it, once.
+
+- The layers below it trust their callers. They do not check again, and take no actor that they would use only for a
+  check. Code in the same process can call them directly, so a check there protects against nobody; it only spreads
+  the decision and adds a parameter to every call.
+- The layers above it may check too, for performance or for usability: refusing before expensive work, or not showing
+  a button that the person cannot use. These are conveniences; the check in the layer that incorporates authorization
+  is the one that counts, and stays even when a layer above repeats it.
+- A rule that is part of what an operation means stays with the operation, wherever it is: "anyone revokes their own
+  key, and only an administrator someone else's" depends on the data that the operation touches, not on whether the
+  caller may use it at all. So does recording who did something (`requestedBy`).
+
+Refusals are tested where the check is made, in the tests of the layer that incorporates authorization.
+
+~~~typescript
+// Not this, when authorization is incorporated in the web layer: the service guards itself as well, and every
+// caller passes an actor only for that.
+public async listUsers(entityManager: EntityManager, actor: Identity): Promise<UserSummary[]> {
+    this.requireAdmin(actor);
+    // ...
+}
+
+// This: the web layer guards the route, and the service does its work.
+app.use("/admin", gate.createAdministratorRequestHandler());
+
+public async listUsers(entityManager: EntityManager): Promise<UserSummary[]> {
+    // ...
+}
+~~~
+
+Reasoning: one decision, made in one layer, is easy to find, to review and to test, and what that layer guards cannot
+be reached around it except from below it. Checks scattered through the layers below suggest a protection that they do
+not give.
+
+## 56. A method takes the records that it works on, not the names or ids to find them by
+
+A method that works on records of a kind takes those records, not the names or ids that they would be found by. Finding
+them is the caller's work, done once, where the names come in (a form, a request, a command), as rule 28 converts a
+wire format at the boundary and rule 26 passes the object instead of its fields. The method then does one thing, and a
+caller that already holds the records does not have them looked up again.
+
+Inside, the method works with the objects, not with ids taken from them: it keeps a `Set<RoleRecord>`, not a
+`Set<string>` of their ids beside the records. An id is used only where it is compared with a row that holds ids, such
+as a `UserRoleRecord`'s `roleId`.
+
+~~~typescript
+// Not this: the method finds the roles from their names, then keeps a set of their ids to work with.
+public static async replaceRolesOf(entityManager: EntityManager, userId: string, names: string[]): Promise<void> {
+    const roles: RoleRecord[] = await RoleRecord.listByNames(entityManager, names);
+    const wanted: Set<string> = new Set(roles.map((role) => role.id));
+    const current: UserRoleRecord[] = await entityManager.find(UserRoleRecord, { userId });
+    const kept: Set<string> = new Set();
+    // ...
+}
+
+// This: the caller finds the roles, and the method works with them.
+public static async setUserRoles(entityManager: EntityManager, userId: string, roles: RoleRecord[]): Promise<void> {
+    const currentUserRoles: UserRoleRecord[] = await entityManager.find(UserRoleRecord, { userId });
+    const unchangedRoles: Set<RoleRecord> = new Set();
+
+    for (const currentUserRole of currentUserRoles) {
+        const wantedRole: RoleRecord | undefined = roles.find((role) => role.id === currentUserRole.roleId);
+
+        if (wantedRole !== undefined) {
+            unchangedRoles.add(wantedRole);
+        }
+        else {
+            currentUserRole.delete(entityManager);
+        }
+    }
+
+    for (const role of roles) {
+        if (!unchangedRoles.has(role)) {
+            UserRoleRecord.create(entityManager, userId, role.id);
+        }
+    }
+}
+~~~
+
+A method whose job is finding, such as a record's `findByName` or `listByNames` (rule 40), takes the names, since
+they are what it finds by. So does a method that only needs the name itself, such as one that checks it.
+
+The place where the names come in is the entry point of the operation (rule 43): the route handler, the command of
+a tool. It finds the records, refuses a name that nothing has with an error that the person can read, and hands the
+records to everything below it. Work in the background that finds its record again in a transaction of its own (rule
+41) takes the id, since the record that it held belongs to a transaction that has ended.
+
+Reasoning: a method that both finds and works does two things, and every caller pays for the finding, even one that
+holds the records already. Ids taken from objects that are at hand are a second copy of the same set, kept in step by
+hand, and a reader has to map each id back to its object.

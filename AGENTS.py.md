@@ -932,3 +932,25 @@ user: UserRecord | None = UserRecord.get_by_issuer_and_username(session, issuer,
 ```
 
 A query that returns a value made from the entity rather than the entity (a count, a list of names, a pydantic settings object) is still a static method of the entity. Adding a new object to the session is not a query and needs no method; an instance that is saved with a flush, so that a violated constraint shows at once, has an instance method `save(session)`. Which entity a query belongs to is the one whose table it reads or writes; a query that joins tables lives on the entity that the caller starts from.
+
+## 44. Hold the objects, not their ids
+
+When code already has domain objects in hand, collections and lookups hold the objects themselves (`set[Sleeve]`, `dict[Mandate, Decimal]`), never their ids (`set[int]` of `mandate_id`s, `dict[int, Decimal]` keyed by `mandate_id`). An id is a database detail: a bare `int` says nothing about what it identifies, invites comparing a `mandate_id` against a `class_seq`, and forces a lookup back to the object the moment you need anything else from it. Messages name objects by their human-facing key (`mandate.code`), not their id.
+
+```python
+# Not this: the objects are in hand, but the code tracks their ids
+active_mandate_ids: set[int] = set()
+for active_sleeve in Sleeve.get_list_for_fund_and_date(session, fund, date_from):
+    active_mandate_ids.add(active_sleeve.mandate_id)
+if sleeve.mandate_id not in active_mandate_ids:
+    raise ValueError(f"sleeve {sleeve.mandate_id} is not active on {date_from}")
+
+# This: hold the sleeves, compare sleeves, name the mandate by its code
+active_sleeves: set[Sleeve] = set(Sleeve.get_list_for_fund_and_date(session, fund, date_from))
+if sleeve not in active_sleeves:
+    raise ValueError(f"sleeve {sleeve.mandate.code} is not active on {date_from}")
+```
+
+A class used as a set member or dict key must define `__eq__` and `__hash__` on its identity (`Mandate` hashes its `id`, `Sleeve` its `(fund_id, mandate_id)`), so two instances of the same row compare equal.
+
+Ids stay where they are the actual data: the columns of a query's `where` clause, the foreign-key fields set when constructing an entity, wire formats and file formats that carry keys, and operations that are purely about identity (rule 22's exception).

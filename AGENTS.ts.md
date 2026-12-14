@@ -1331,6 +1331,13 @@ open a transaction, fork or flush, so a service does not hold the entity manager
   transaction that waits for a lock can hold the database's only connection while the holder of the lock waits for it.
 - **Background work is its own entry point at each event.** A run that goes on after the request that started it
   opens a transaction for each thing that happens to it (rule 41's live records).
+- **A request has an entity manager of its own.** Each HTTP request gets a fork of the server's entity manager before
+  anything reads the database for it (the gate that recognizes the person comes after it), and every transaction of the
+  request is opened on that fork, never on the server's. When a transaction commits, the records that it read and made
+  are handed back to the fork, so a later transaction of the same request finds them as the same objects: the user
+  whom the gate recognized can be changed in the handler's transaction, and is stored when that one commits. Work in
+  the background never uses a request's entity manager, since it outlives the request: it opens its transactions on
+  the server's.
 
 ~~~typescript
 // Not this: the service opens the transaction, so the handler cannot put two operations in one unit of work.

@@ -809,6 +809,8 @@ class PriceUpdater:
 
 Reasoning: header blocks grow into essays that restate the code, drift out of date as the code changes, and push the code itself below the fold. The hats (rule 1) already mark where each declaration begins, and a reader who wants to know what a class does reads its public methods.
 
+**Exception: never remove existing docstrings or header comments from hand-written code.** Do not add docstrings or top-of-block comment essays when writing new code, and do not generate them during refactors — but when editing or refactoring hand-written code that already has docstrings or explanatory header comments written to capture structure or domain context, preserve them intact (updating renamed identifiers only when necessary) rather than stripping them out.
+
 ## 36. A raise nested inside a construction branch becomes the `else`, not a mid-block guard
 
 Rule 19's guard-clause carve-out — `if not valid: raise` is fine — is for a raise at the top of a function, before any other work has started; there's no branch for the reader to carry the negation across because nothing follows it but the rest of the function. Once a `raise` sits inside a block that already exists to build and return a value, that carve-out no longer applies: the block's later code is written on the assumption that the checked-for case didn't happen, so a mid-block guard clause makes the reader hold that assumption across the raise instead of seeing it stated as a branch. Express both outcomes as one `if <premise>: <happy path> else: raise` — the same shape rule 19's own example uses — so the two outcomes are two visible branches of one decision.
@@ -954,3 +956,21 @@ if sleeve not in active_sleeves:
 A class used as a set member or dict key must define `__eq__` and `__hash__` on its identity (`Mandate` hashes its `id`, `Sleeve` its `(fund_id, mandate_id)`), so two instances of the same row compare equal.
 
 Ids stay where they are the actual data: the columns of a query's `where` clause, the foreign-key fields set when constructing an entity, wire formats and file formats that carry keys, and operations that are purely about identity (rule 22's exception).
+
+## 45. Each distribution has one flat top-level import package matching its name — never a shared namespace directory
+
+A package directory named with hyphens (`bearpond-server`) puts its Python source in `<package>/src/<package_with_underscores>/` (`bearpond-server/src/bearpond_server/`, imported as `bearpond_server`), as an ordinary package with an `__init__.py`. Never split sibling distributions across a shared PEP 420 namespace directory (`bearpond-server/src/bearpond/server/`, imported as `bearpond.server`).
+
+```
+# Not this: sibling distributions sharing a `bearpond/` namespace directory
+bearpond-protocol/src/bearpond/protocol/
+bearpond-server/src/bearpond/server/
+bearpond-http/src/bearpond/http/
+
+# This: each distribution owns one top-level package named after itself
+bearpond-protocol/src/bearpond_protocol/
+bearpond-server/src/bearpond_server/
+bearpond-http/src/bearpond_http/
+```
+
+Reasoning: an import like `from bearpond_server import repository` names the distribution and directory it comes from on sight, instead of hiding behind a shared `bearpond.` prefix whose pieces are scattered across the workspace. It also avoids PEP 420 namespace-package traps with editable installs, `pythonpath`, and type checkers when some sibling packages are installed and others are read from source, and it pairs directly with rule 41's test layout (`tests/bearpond_server/` mirroring `src/bearpond_server/`).
